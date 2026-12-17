@@ -1,4 +1,3 @@
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,10 +8,18 @@
 
 #define ANSI_ALT_SCREEN_ON  "\x1b[?1049h"
 #define ANSI_ALT_SCREEN_OFF "\x1b[?1049l"
-#define ANSI_CLEAR_SCREEN   "\x1b[2J"
+#define ANSI_CURSOR_HOME    "\x1b[H"
+#define ANSI_CLEAR_LINE     "\x1b[K"
 #define ANSI_CURSOR_HIDE    "\x1b[?25l"
 #define ANSI_CURSOR_SHOW    "\x1b[?25h"
+
 #define ANSI_RESET          "\x1b[0m"
+#define ANSI_BOLD           "\x1b[1m"
+#define ANSI_DIM            "\x1b[2m"
+#define ANSI_INVERSE        "\x1b[7m"
+#define ANSI_FG_YELLOW      "\x1b[33m"
+#define ANSI_FG_GREEN       "\x1b[32m"
+#define ANSI_FG_CYAN        "\x1b[36m"
 
 struct termios orig_termios;
 
@@ -33,13 +40,28 @@ typedef enum {
 } Mode;
 
 typedef struct {
-	int row;
-	int col;
+	char hash[16];
+	char parents[64];
+	char refs[128];
+	char author[64];
+	char date[32];
+	char subject[256];
+} Commit;
+
+typedef struct {
+	Commit* items;
+	size_t count;
+	size_t capacity;
+} CommitList;
+
+typedef struct {
 	int term_rows;
 	int term_cols;
+	size_t selected_index;
+	size_t scroll_offset;
 	bool running;
 	Mode mode;
-} Config ;
+} Config;
 
 void update_window_size(Config* config) {
 	struct winsize ws;
@@ -52,14 +74,10 @@ void update_window_size(Config* config) {
 	}
 }
 
-void cleanup() {
+void cleanup(void) {
 	tcsetattr(STDIN_FILENO, TCSANOW, &orig_termios);
 	write(STDOUT_FILENO, ANSI_CURSOR_SHOW, strlen(ANSI_CURSOR_SHOW));
 	write(STDOUT_FILENO, ANSI_ALT_SCREEN_OFF, strlen(ANSI_ALT_SCREEN_OFF));
-}
-
-void clean_screen() {
-	write(STDOUT_FILENO, ANSI_CLEAR_SCREEN, strlen(ANSI_CLEAR_SCREEN));
 }
 
 int read_key() {
@@ -95,46 +113,388 @@ int read_key() {
 	return c;
 }
 
-void handle_input(Config* config, int key) {
+int get_commit_list_height(const Config* config) {
+	int h = config->term_rows - 8;
+	return (h > 1) ? h : 1;
+}
+
+void handle_commit_list_input(Config* config, const CommitList* commits, int key) {
+	int visible_rows = get_commit_list_height(config);
+
 	switch (key) {
 		case KEY_ARROW_UP:
-			if (config->row > 1) {
-				config->row--;
+		case 'k':
+			if (config->selected_index > 0) {
+				config->selected_index--;
+				if (config->selected_index < config->scroll_offset) {
+					config->scroll_offset = config->selected_index;
+				}
 			}
 			break;
+
 		case KEY_ARROW_DOWN:
-			if (config->row < config->term_rows) {
-				config->row++;
+		case 'j':
+			if (commits->count > 0 && config->selected_index < commits->count - 1) {
+				config->selected_index++;
+				if (config->selected_index >= config->scroll_offset + (size_t)visible_rows) {
+					config->scroll_offset = config->selected_index - (size_t)visible_rows + 1;
+				}
 			}
 			break;
-		case KEY_ARROW_RIGHT:
-			if (config->col < config->term_cols) {
-				config->col++;
+
+		case 'g':
+			config->selected_index = 0;
+			config->scroll_offset = 0;
+			break;
+
+		case 'G':
+			if (commits->count > 0) {
+				config->selected_index = commits->count - 1;
+				if (commits->count > (size_t)visible_rows) {
+					config->scroll_offset = commits->count - (size_t)visible_rows;
+				}
 			}
 			break;
-		case KEY_ARROW_LEFT:
-			if (config->col > 1) {
-				config->col--;
-			}
+
+		case KEY_ENTER:
+			config->mode = MODE_DIFF_VIEW;
 			break;
+
+		case '/':
+			config->mode = MODE_SEARCH;
+			break;
+
 		case 'q':
 			config->running = false;
 			break;
 	}
 }
 
-void draw(Config* config) {
-	char buffer[32];
-	snprintf(buffer, sizeof(buffer), "\x1b[%d;%dH@", config->row, config->col);
-	write(STDOUT_FILENO, buffer, strlen(buffer));
+void handle_input(Config* config, const CommitList* commits, int key) {
+	if (key == KEY_NONE) return;
+
+	switch (config->mode) {
+		case MODE_COMMIT_LIST:
+			handle_commit_list_input(config, commits, key);
+			break;
+		case MODE_DIFF_VIEW:
+		case MODE_SEARCH:
+			if (key == KEY_ESC || key == 'q') {
+				config->mode = MODE_COMMIT_LIST;
+			}
+			break;
+	}
 }
 
-int main(int argc, char* argv[]) {
-	if (tcgetattr(STDIN_FILENO, &orig_termios) == -1) {
-        perror("tcgetattr");
-        return 1;
+void draw_box_border(int cols, const char* left, const char* right, const char* title, bool newline) {
+	char out[2048];
+	int pos = 0;
+	int inner = cols - 2;
+	if (inner < 0) inner = 0;
+
+	pos += snprintf(out + pos, sizeof(out) - pos, "%s%s", ANSI_DIM, left);
+
+	int used = 0;
+	if (title && title[0] != '\0' && inner > 4) {
+		int tlen = (int)strlen(title);
+		if (tlen > inner - 4) tlen = inner - 4;
+		pos += snprintf(out + pos, sizeof(out) - pos, "─%s%s %.*s %s%s",
+		                ANSI_RESET, ANSI_BOLD, tlen, title, ANSI_RESET, ANSI_DIM);
+		used = tlen + 3;
+	}
+
+	for (int i = used; i < inner && pos < (int)sizeof(out) - 16; i++) {
+		pos += snprintf(out + pos, sizeof(out) - pos, "─");
+	}
+
+	pos += snprintf(out + pos, sizeof(out) - pos, "%s%s%s%s",
+	                right, ANSI_RESET, ANSI_CLEAR_LINE, newline ? "\r\n" : "");
+	write(STDOUT_FILENO, out, strlen(out));
+}
+
+void draw_box_row(int cols, const char* raw_text, const char* styled_text) {
+	char out[2048];
+	int inner = cols - 4;
+	if (inner < 0) inner = 0;
+
+	int raw_len = (int)strlen(raw_text);
+	int pad = inner - raw_len;
+	if (pad < 0) pad = 0;
+
+	snprintf(out, sizeof(out), "%s│%s %s%*s %s│%s%s\r\n",
+	         ANSI_DIM, ANSI_RESET,
+	         styled_text, pad, "",
+	         ANSI_DIM, ANSI_RESET, ANSI_CLEAR_LINE);
+	write(STDOUT_FILENO, out, strlen(out));
+}
+
+void draw_commit_details_pane(const Config* config, const Commit* c) {
+	int inner = config->term_cols - 4;
+	if (inner < 1) inner = 1;
+	if (inner > 500) inner = 500;
+
+	char raw[512];
+	char styled[1024];
+
+	draw_box_border(config->term_cols, "├", "┤", "COMMIT DETAILS", true);
+
+	snprintf(raw, sizeof(raw), "Commit:  %-10s  Parents: %s",
+	         c->hash, c->parents[0] ? c->parents : "(root)");
+	raw[inner] = '\0';
+	snprintf(styled, sizeof(styled), "%sCommit:%s  %s%-10s%s  %sParents:%s %s",
+	         ANSI_DIM, ANSI_RESET, ANSI_FG_YELLOW, c->hash, ANSI_RESET,
+	         ANSI_DIM, ANSI_RESET, c->parents[0] ? c->parents : "(root)");
+	if ((int)strlen(raw) >= inner) snprintf(styled, sizeof(styled), "%s", raw);
+	draw_box_row(config->term_cols, raw, styled);
+
+	snprintf(raw, sizeof(raw), "Author:  %-28.28s  Date: %s", c->author, c->date);
+	raw[inner] = '\0';
+	snprintf(styled, sizeof(styled), "%sAuthor:%s  %-28.28s  %sDate:%s %s%s%s",
+	         ANSI_DIM, ANSI_RESET, c->author,
+	         ANSI_DIM, ANSI_RESET, ANSI_DIM, c->date, ANSI_RESET);
+	if ((int)strlen(raw) >= inner) snprintf(styled, sizeof(styled), "%s", raw);
+	draw_box_row(config->term_cols, raw, styled);
+
+	snprintf(raw, sizeof(raw), "Subject: %s", c->subject);
+	raw[inner] = '\0';
+	snprintf(styled, sizeof(styled), "%sSubject:%s %s", ANSI_DIM, ANSI_RESET, c->subject);
+	if ((int)strlen(raw) >= inner) snprintf(styled, sizeof(styled), "%s", raw);
+	draw_box_row(config->term_cols, raw, styled);
+}
+
+void draw_commit_list(const Config* config, const CommitList* commits) {
+	draw_box_border(config->term_cols, "┌", "┐", "GIT EXPLORER · COMMIT LOG", true);
+
+	int list_rows = get_commit_list_height(config);
+	int inner = config->term_cols - 4;
+	if (inner < 1) inner = 1;
+	if (inner > 500) inner = 500;
+
+	char raw[512];
+	char styled[1024];
+
+	for (int row = 0; row < list_rows; row++) {
+		size_t idx = config->scroll_offset + (size_t)row;
+
+		if (idx < commits->count) {
+			const Commit* c = &commits->items[idx];
+			bool is_selected = (idx == config->selected_index);
+
+			if (c->refs[0] != '\0') {
+				snprintf(raw, sizeof(raw), "● %-8s %s %s", c->hash, c->refs, c->subject);
+			} else {
+				snprintf(raw, sizeof(raw), "● %-8s %s", c->hash, c->subject);
+			}
+			raw[inner] = '\0';
+
+			if (is_selected) {
+				snprintf(styled, sizeof(styled), "%s%s%-*s%s",
+				         ANSI_INVERSE, ANSI_BOLD, inner, raw, ANSI_RESET);
+				draw_box_row(config->term_cols, raw, styled);
+			} else {
+				int used = 11;
+				int avail = inner - used;
+				if (avail < 0) avail = 0;
+
+				if (c->refs[0] != '\0') {
+					int rlen = (int)strlen(c->refs);
+					if (rlen > avail) rlen = avail;
+					int slen = avail - rlen - 1;
+					if (slen < 0) slen = 0;
+
+					snprintf(styled, sizeof(styled), "%s●%s %s%-8s%s %s%.*s%s %.*s",
+					         ANSI_FG_CYAN, ANSI_RESET,
+					         ANSI_DIM, c->hash, ANSI_RESET,
+					         ANSI_FG_GREEN, rlen, c->refs, ANSI_RESET,
+					         slen, c->subject);
+				} else {
+					snprintf(styled, sizeof(styled), "%s●%s %s%-8s%s %.*s",
+					         ANSI_FG_CYAN, ANSI_RESET,
+					         ANSI_DIM, c->hash, ANSI_RESET,
+					         avail, c->subject);
+				}
+				draw_box_row(config->term_cols, raw, styled);
+			}
+		} else {
+			snprintf(raw, sizeof(raw), "~");
+			snprintf(styled, sizeof(styled), "%s~%s", ANSI_DIM, ANSI_RESET);
+			draw_box_row(config->term_cols, raw, styled);
+		}
+	}
+
+	if (commits->count > 0) {
+		draw_commit_details_pane(config, &commits->items[config->selected_index]);
+	}
+
+	char status[256];
+	snprintf(status, sizeof(status),
+	         "%zu/%zu · [j/k] Move  [g/G] Top/Bottom  [Enter] Diff  [/] Search  [q] Quit",
+	         commits->count > 0 ? config->selected_index + 1 : 0,
+	         commits->count);
+	draw_box_border(config->term_cols, "└", "┘", status, false);
+}
+
+void draw_placeholder_view(const Config* config, const char* title, const char* hint) {
+	draw_box_border(config->term_cols, "┌", "┐", title, true);
+
+	int body_rows = config->term_rows - 2;
+	int inner = config->term_cols - 4;
+	if (inner < 1) inner = 1;
+	if (inner > 500) inner = 500;
+
+	char raw[512];
+	for (int row = 0; row < body_rows; row++) {
+		if (row == 1) {
+			snprintf(raw, sizeof(raw), "%s", hint);
+			raw[inner] = '\0';
+			draw_box_row(config->term_cols, raw, raw);
+		} else {
+			draw_box_row(config->term_cols, "", "");
+		}
+	}
+
+	draw_box_border(config->term_cols, "└", "┘", "[Esc / q] Back to Commit List", false);
+}
+
+void draw(const Config* config, const CommitList* commits) {
+	write(STDOUT_FILENO, ANSI_CURSOR_HOME, strlen(ANSI_CURSOR_HOME));
+
+	switch (config->mode) {
+		case MODE_COMMIT_LIST:
+			draw_commit_list(config, commits);
+			break;
+		case MODE_DIFF_VIEW:
+			draw_placeholder_view(config, "GIT EXPLORER · DIFF VIEW", "Diff view ready to be wired up...");
+			break;
+		case MODE_SEARCH:
+			draw_placeholder_view(config, "GIT EXPLORER · SEARCH", "Search view ready to be wired up...");
+			break;
+	}
+}
+
+void trim_newline(char *str) {
+    size_t len = strlen(str);
+    while (len > 0 && (str[len - 1] == '\n' || str[len - 1] == '\r')) {
+        str[--len] = '\0';
     }
-    atexit(cleanup);
+}
+
+void push_commit(CommitList *list, Commit c) {
+    if (list->count >= list->capacity) {
+        size_t new_cap = list->capacity == 0 ? 10 : list->capacity * 2;
+        Commit *tmp = realloc(list->items, sizeof(Commit) * new_cap);
+        if (!tmp) {
+            perror("Failed to realloc CommitList");
+            return;
+        }
+        list->items = tmp;
+        list->capacity = new_cap;
+    }
+    list->items[list->count++] = c;
+}
+
+CommitList load_commits(void) {
+    CommitList list = {
+        .items = malloc(sizeof(Commit) * 10),
+        .count = 0,
+        .capacity = 10
+    };
+
+    if (!list.items) {
+        perror("Failed to allocate CommitList");
+        list.capacity = 0;
+        return list;
+    }
+
+    FILE *file = popen("git log --parents --decorate --abbrev-commit 2>/dev/null", "r");
+    if (file == NULL) {
+        perror("Failed to get commits");
+        return list;
+    }
+
+    Commit current = {0};
+    int has_commit = 0;
+    char line[1024];
+
+    while (fgets(line, sizeof(line), file) != NULL) {
+        trim_newline(line);
+
+        if (strncmp(line, "commit ", 7) == 0) {
+            if (has_commit) {
+                push_commit(&list, current);
+                memset(&current, 0, sizeof(Commit));
+            }
+            has_commit = 1;
+
+            char *p = line + 7;
+
+            char *ref_start = strchr(p, '(');
+            if (ref_start) {
+                snprintf(current.refs, sizeof(current.refs), "%s", ref_start);
+                *ref_start = '\0';
+            }
+
+            char *space = strchr(p, ' ');
+            if (space) {
+                *space = '\0';
+                snprintf(current.hash, sizeof(current.hash), "%.15s", p);
+
+                char *parents_start = space + 1;
+                while (*parents_start == ' ') parents_start++;
+
+                size_t plen = strlen(parents_start);
+                while (plen > 0 && parents_start[plen - 1] == ' ') {
+                    parents_start[--plen] = '\0';
+                }
+                snprintf(current.parents, sizeof(current.parents), "%s", parents_start);
+            } else {
+                snprintf(current.hash, sizeof(current.hash), "%.15s", p);
+            }
+        } 
+        else if (strncmp(line, "Author:", 7) == 0) {
+            char *val = line + 7;
+            while (*val == ' ' || *val == '\t') val++;
+            snprintf(current.author, sizeof(current.author), "%s", val);
+        } 
+        else if (strncmp(line, "Date:", 5) == 0) {
+            char *val = line + 5;
+            while (*val == ' ' || *val == '\t') val++;
+            snprintf(current.date, sizeof(current.date), "%s", val);
+        } 
+        else if (strncmp(line, "    ", 4) == 0 && current.subject[0] == '\0') {
+            snprintf(current.subject, sizeof(current.subject), "%s", line + 4);
+        }
+    }
+
+    if (has_commit) {
+        push_commit(&list, current);
+    }
+
+    pclose(file);
+    return list;
+}
+
+void free_commits(CommitList *list) {
+    free(list->items);
+    list->items = NULL;
+    list->count = 0;
+    list->capacity = 0;
+}
+
+int main(void) {
+	CommitList commits = load_commits();
+	if (commits.count == 0) {
+		fprintf(stderr, "No commits found (not a git repository or empty history).\n");
+		free_commits(&commits);
+		return 1;
+	}
+
+	if (tcgetattr(STDIN_FILENO, &orig_termios) == -1) {
+		perror("tcgetattr");
+		free_commits(&commits);
+		return 1;
+	}
+	atexit(cleanup);
 
     struct termios raw = orig_termios;
     raw.c_lflag &= ~(ECHO | ICANON);
@@ -149,15 +509,20 @@ int main(int argc, char* argv[]) {
 	write(STDOUT_FILENO, ANSI_ALT_SCREEN_ON, strlen(ANSI_ALT_SCREEN_ON));
 	write(STDOUT_FILENO, ANSI_CURSOR_HIDE, strlen(ANSI_CURSOR_HIDE));
 
-    Config config = { .row = 1, .col = 1, .running = true, .mode = MODE_COMMIT_LIST };
-    update_window_size(&config);
+	Config config = {
+		.selected_index = 0,
+		.scroll_offset = 0,
+		.running = true,
+		.mode = MODE_COMMIT_LIST
+	};
 
 	while (config.running) {
-		clean_screen();
-		draw(&config);
+		update_window_size(&config);
+		draw(&config, &commits);
 		int key = read_key();
-		handle_input(&config, key);
+		handle_input(&config, &commits, key);
 	}
 
+	free_commits(&commits);
 	return 0;
 }
