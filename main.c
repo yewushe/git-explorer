@@ -204,8 +204,8 @@ int read_key(void) {
 }
 
 int get_commit_list_height(const Config* config) {
-	int h = config->term_rows - 8;
-	return (h > 1) ? h : 1;
+    int h = config->term_rows - 6;
+    return (h > 1) ? h : 1;
 }
 
 int get_diff_view_height(const Config* config) {
@@ -343,46 +343,60 @@ void handle_input(Config* config, const CommitList* commits, DiffView* diff, int
 	}
 }
 
-void draw_box_border(int cols, const char* left, const char* right, const char* title, bool newline) {
-	char out[2048];
-	int pos = 0;
-	int inner = cols - 2;
-	if (inner < 0) inner = 0;
-
-	pos += snprintf(out + pos, sizeof(out) - pos, "%s%s", ANSI_DIM, left);
-
-	int used = 0;
-	if (title && title[0] != '\0' && inner > 4) {
-		int tlen = (int)strlen(title);
-		if (tlen > inner - 4) tlen = inner - 4;
-		pos += snprintf(out + pos, sizeof(out) - pos, "─%s%s %.*s %s%s",
-		                ANSI_RESET, ANSI_BOLD, tlen, title, ANSI_RESET, ANSI_DIM);
-		used = tlen + 3;
-	}
-
-	for (int i = used; i < inner && pos < (int)sizeof(out) - 16; i++) {
-		pos += snprintf(out + pos, sizeof(out) - pos, "─");
-	}
-
-	pos += snprintf(out + pos, sizeof(out) - pos, "%s%s%s%s",
-	                right, ANSI_RESET, ANSI_CLEAR_LINE, newline ? "\r\n" : "");
-	write(STDOUT_FILENO, out, strlen(out));
+int get_border_right_column(int cols) {
+    return cols - 1;
 }
 
 void draw_box_row(int cols, const char* raw_text, const char* styled_text) {
-	char out[2048];
-	int inner = cols - 4;
-	if (inner < 0) inner = 0;
+    int right_col = get_border_right_column(cols);
 
-	int raw_len = (int)strlen(raw_text);
-	int pad = inner - raw_len;
-	if (pad < 0) pad = 0;
+    if (right_col < 3) return;
 
-	snprintf(out, sizeof(out), "%s│%s %s%*s %s│%s%s\r\n",
-	         ANSI_DIM, ANSI_RESET,
-	         styled_text, pad, "",
-	         ANSI_DIM, ANSI_RESET, ANSI_CLEAR_LINE);
-	write(STDOUT_FILENO, out, strlen(out));
+    char out[8192];
+    int pos = 0;
+
+    pos += snprintf(out + pos, sizeof(out) - pos, "\x1b[1G%s│%s ", ANSI_BOLD, ANSI_RESET);
+    pos += snprintf(out + pos, sizeof(out) - pos, "%s", styled_text);
+    pos += snprintf(out + pos, sizeof(out) - pos, "\x1b[K\x1b[%dG%s│%s", right_col, ANSI_BOLD, ANSI_RESET);
+
+    write(STDOUT_FILENO, out, pos);
+    write(STDOUT_FILENO, "\r\n", 2);
+}
+
+void draw_box_border(int cols, const char* left, const char* right, const char* title, bool newline) {
+    int right_col = get_border_right_column(cols);
+
+    if (right_col < 2) return;
+
+    char out[4096];
+    int pos = 0;
+
+    pos += snprintf(out + pos, sizeof(out) - pos, "\x1b[1G%s%s%s", ANSI_BOLD, left, ANSI_RESET);
+    for (int col = 2; col < right_col; col++) {
+        pos += snprintf(out + pos, sizeof(out) - pos, "─");
+    }
+    pos += snprintf(out + pos, sizeof(out) - pos, "\x1b[%dG%s%s%s", right_col, ANSI_BOLD, right, ANSI_RESET);
+
+    write(STDOUT_FILENO, out, pos);
+
+    if (title && title[0] != '\0') {
+        char title_out[1024];
+
+        int max_title = right_col - 5;
+        int len = (int)strlen(title);
+
+        if (len > max_title) len = max_title;
+
+        int n = snprintf(title_out, sizeof(title_out), "\x1b[2G─%s%s %.*s %s%s", ANSI_RESET, ANSI_BOLD, len, title, ANSI_RESET, ANSI_BOLD);
+
+        if (n > 0) {
+            write(STDOUT_FILENO, title_out, n);
+        }
+    }
+
+    if (newline) {
+        write(STDOUT_FILENO, "\r\n", 2);
+    }
 }
 
 void draw_commit_details_pane(const Config* config, const Commit* c) {
@@ -445,9 +459,8 @@ void draw_commit_list(const Config* config, const CommitList* commits) {
 			raw[inner] = '\0';
 
 			if (is_selected) {
-				snprintf(styled, sizeof(styled), "%s%s%-*s%s",
-				         ANSI_INVERSE, ANSI_BOLD, inner, raw, ANSI_RESET);
-				draw_box_row(config->term_cols, raw, styled);
+			    snprintf(styled, sizeof(styled), "%s%s%s%s", ANSI_INVERSE, ANSI_BOLD, raw, ANSI_RESET);
+			    draw_box_row(config->term_cols, raw, styled);
 			} else {
 				int used = 11;
 				int avail = inner - used;
