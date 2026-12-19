@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <stdbool.h>
 #include <sys/ioctl.h>
+#include <ctype.h>
 
 #define ANSI_ALT_SCREEN_ON  "\x1b[?1049h"
 #define ANSI_ALT_SCREEN_OFF "\x1b[?1049l"
@@ -66,12 +67,13 @@ typedef struct {
 } DiffView;
 
 typedef struct {
-	int term_rows;
-	int term_cols;
-	size_t selected_index;
-	size_t scroll_offset;
-	bool running;
-	Mode mode;
+    int term_rows;
+    int term_cols;
+    size_t selected_index;
+    size_t scroll_offset;
+    bool running;
+    Mode mode;
+    char search_query[128];
 } Config;
 
 void update_window_size(Config* config) {
@@ -213,59 +215,164 @@ int get_diff_view_height(const Config* config) {
 	return (h > 1) ? h : 1;
 }
 
+bool contains_ignore_case(const char* text, const char* query) {
+    if (!text || !query) return false;
+
+    if (*query == '\0') return true;
+
+    for (; *text; text++) {
+        const char* a = text;
+        const char* b = query;
+
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+            a++;
+            b++;
+        }
+
+        if (*b == '\0') return true;
+    }
+
+    return false;
+}
+
+bool commit_matches(const Commit* c, const char* query) {
+    if (!query || query[0] == '\0') return true;
+
+    return contains_ignore_case(c->hash, query) ||
+           contains_ignore_case(c->parents, query) ||
+           contains_ignore_case(c->refs, query) ||
+           contains_ignore_case(c->author, query) ||
+           contains_ignore_case(c->date, query) ||
+           contains_ignore_case(c->subject, query);
+}
+
+size_t get_matching_count(const CommitList* commits, const Config* config) {
+    size_t count = 0;
+    for (size_t i = 0; i < commits->count; i++) {
+        if (commit_matches(&commits->items[i],
+                           config->search_query)) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
+const Commit* get_matching_commit(const CommitList* commits, const Config* config, size_t position) {
+    size_t found = 0;
+
+    for (size_t i = 0; i < commits->count; i++) {
+        if (commit_matches(&commits->items[i],
+                           config->search_query)) {
+            if (found == position) {
+                return &commits->items[i];
+            }
+
+            found++;
+        }
+    }
+
+    return NULL;
+}
+
 void handle_commit_list_input(Config* config, const CommitList* commits, DiffView* diff, int key) {
-	int visible_rows = get_commit_list_height(config);
+    int visible_rows = get_commit_list_height(config);
+    size_t count = get_matching_count(commits, config);
 
-	switch (key) {
-		case KEY_ARROW_UP:
-		case 'k':
-			if (config->selected_index > 0) {
-				config->selected_index--;
-				if (config->selected_index < config->scroll_offset) {
-					config->scroll_offset = config->selected_index;
-				}
-			}
-			break;
+    switch (key) {
+        case KEY_ARROW_UP:
+        case 'k':
+            if (config->selected_index > 0) {
+                config->selected_index--;
 
-		case KEY_ARROW_DOWN:
-		case 'j':
-			if (commits->count > 0 && config->selected_index < commits->count - 1) {
-				config->selected_index++;
-				if (config->selected_index >= config->scroll_offset + (size_t)visible_rows) {
-					config->scroll_offset = config->selected_index - (size_t)visible_rows + 1;
-				}
-			}
-			break;
+                if (config->selected_index < config->scroll_offset) {
+                    config->scroll_offset = config->selected_index;
+                }
+            }
+            break;
 
-		case 'g':
-			config->selected_index = 0;
-			config->scroll_offset = 0;
-			break;
+        case KEY_ARROW_DOWN:
+        case 'j':
+            if (count > 0 && config->selected_index < count - 1) {
+                config->selected_index++;
 
-		case 'G':
-			if (commits->count > 0) {
-				config->selected_index = commits->count - 1;
-				if (commits->count > (size_t)visible_rows) {
-					config->scroll_offset = commits->count - (size_t)visible_rows;
-				}
-			}
-			break;
+                if (config->selected_index >= config->scroll_offset + (size_t)visible_rows) {
+                    config->scroll_offset = config->selected_index - visible_rows + 1;
+                }
+            }
+            break;
 
-		case KEY_ENTER:
-			if (commits->count > 0) {
-				load_diff(diff, commits->items[config->selected_index].hash);
-				config->mode = MODE_DIFF_VIEW;
-			}
-			break;
+        case 'g':
+            config->selected_index = 0;
+            config->scroll_offset = 0;
+            break;
 
-		case '/':
-			config->mode = MODE_SEARCH;
-			break;
+        case 'G':
+            if (count > 0) {
+                config->selected_index = count - 1;
+                config->scroll_offset = count > (size_t)visible_rows ? count - visible_rows : 0;
+            }
+            break;
 
-		case 'q':
-			config->running = false;
-			break;
-	}
+        case KEY_ENTER:
+            if (count > 0) {
+                const Commit* c = get_matching_commit(commits, config, config->selected_index);
+                if (c) {
+                    load_diff(diff, c->hash);
+                    config->mode = MODE_DIFF_VIEW;
+                }
+            }
+            break;
+
+        case '/':
+            config->mode = MODE_SEARCH;
+            break;
+
+        case 'q':
+            config->running = false;
+            break;
+    }
+}
+
+
+void handle_search_input(Config* config, const CommitList* commits, int key) {
+    size_t len = strlen(config->search_query);
+
+    if (key == KEY_ESC) {
+        config->search_query[0] = '\0';
+        config->selected_index = 0;
+        config->scroll_offset = 0;
+        config->mode = MODE_COMMIT_LIST;
+        return;
+    }
+
+    if (key == KEY_ENTER) {
+        config->selected_index = 0;
+        config->scroll_offset = 0;
+        config->mode = MODE_COMMIT_LIST;
+        return;
+    }
+
+    // Backspace
+    if (key == 127 || key == 8) {
+        if (len > 0) {
+            config->search_query[len - 1] = '\0';
+        }
+    }
+    else if (isprint((unsigned char)key) &&
+             len < sizeof(config->search_query) - 1) {
+
+        config->search_query[len] = (char)key;
+        config->search_query[len + 1] = '\0';
+    }
+
+    size_t count = get_matching_count(commits, config);
+
+    if (config->selected_index >= count) {
+        config->selected_index = count > 0 ? count - 1 : 0;
+    }
+
+    config->scroll_offset = 0;
 }
 
 void handle_diff_view_input(Config* config, DiffView* diff, int key) {
@@ -332,10 +439,8 @@ void handle_input(Config* config, const CommitList* commits, DiffView* diff, int
 			handle_diff_view_input(config, diff, key);
 			break;
 		case MODE_SEARCH:
-			if (key == KEY_ESC || key == 'q') {
-				config->mode = MODE_COMMIT_LIST;
-			}
-			break;
+		    handle_search_input(config, commits, key);
+		    break;
 	}
 
 	if (config->mode != prev_mode) {
@@ -434,7 +539,13 @@ void draw_commit_details_pane(const Config* config, const Commit* c) {
 }
 
 void draw_commit_list(const Config* config, const CommitList* commits) {
-	draw_box_border(config->term_cols, "┌", "┐", "GIT EXPLORER · COMMIT LOG", true);
+	char title[256];
+	if (config->search_query[0] != '\0') {
+	    snprintf(title, sizeof(title), "GIT EXPLORER · COMMIT LOG · FILTERED: %s", config->search_query);
+	} else {
+	    snprintf(title, sizeof(title), "GIT EXPLORER · COMMIT LOG");
+	}
+	draw_box_border(config->term_cols, "┌", "┐", title, true);
 
 	int list_rows = get_commit_list_height(config);
 	int inner = config->term_cols - 4;
@@ -446,9 +557,9 @@ void draw_commit_list(const Config* config, const CommitList* commits) {
 
 	for (int row = 0; row < list_rows; row++) {
 		size_t idx = config->scroll_offset + (size_t)row;
+		const Commit* c = get_matching_commit(commits, config, idx);
 
-		if (idx < commits->count) {
-			const Commit* c = &commits->items[idx];
+		if (c != NULL) {
 			bool is_selected = (idx == config->selected_index);
 
 			if (c->refs[0] != '\0') {
@@ -492,15 +603,30 @@ void draw_commit_list(const Config* config, const CommitList* commits) {
 		}
 	}
 
-	if (commits->count > 0) {
-		draw_commit_details_pane(config, &commits->items[config->selected_index]);
-	}
+    const Commit* selected = get_matching_commit(commits, config, config->selected_index);
+
+    if (selected != NULL) {
+        draw_commit_details_pane(config, selected);
+    } else {
+        draw_box_border(config->term_cols, "├", "┤", "COMMIT DETAILS", true);
+        draw_box_row(config->term_cols, "", "");
+        draw_box_row(config->term_cols, "", "");
+        draw_box_row(config->term_cols, "", "");
+    }
 
 	char status[256];
-	snprintf(status, sizeof(status),
-	         "%zu/%zu · [j/k] Move  [g/G] Top/Bottom  [Enter] Diff  [/] Search  [q] Quit",
-	         commits->count > 0 ? config->selected_index + 1 : 0,
-	         commits->count);
+	size_t matching_count = get_matching_count(commits, config);
+	if (config->search_query[0] != '\0') {
+	    snprintf(status, sizeof(status),
+	             "%zu/%zu · FILTERED · [j/k] Move  [g/G] Top/Bottom  [Enter] Diff  [/] Search  [q] Quit",
+	             matching_count > 0 ? config->selected_index + 1 : 0,
+	             matching_count);
+	} else {
+	    snprintf(status, sizeof(status),
+	             "%zu/%zu · [j/k] Move  [g/G] Top/Bottom  [Enter] Diff  [/] Search  [q] Quit",
+	             matching_count > 0 ? config->selected_index + 1 : 0,
+	             matching_count);
+	}
 	draw_box_border(config->term_cols, "└", "┘", status, false);
 }
 
@@ -557,26 +683,43 @@ void draw_diff_view(const Config* config, const Commit* commit, const DiffView* 
 	draw_box_border(config->term_cols, "└", "┘", status, false);
 }
 
-void draw_placeholder_view(const Config* config, const char* title, const char* hint) {
-	draw_box_border(config->term_cols, "┌", "┐", title, true);
+void draw_search_view(const Config* config, const CommitList* commits) {
+    char title[256];
+    snprintf(title, sizeof(title), "GIT EXPLORER · SEARCH");
+    draw_box_border(config->term_cols, "┌", "┐", title, true);
 
-	int body_rows = config->term_rows - 2;
-	int inner = config->term_cols - 4;
-	if (inner < 1) inner = 1;
-	if (inner > 500) inner = 500;
+    char raw[512];
+    char styled[1024];
 
-	char raw[512];
-	for (int row = 0; row < body_rows; row++) {
-		if (row == 1) {
-			snprintf(raw, sizeof(raw), "%s", hint);
-			raw[inner] = '\0';
-			draw_box_row(config->term_cols, raw, raw);
-		} else {
-			draw_box_row(config->term_cols, "", "");
-		}
-	}
+    size_t matches = get_matching_count(commits, config);
 
-	draw_box_border(config->term_cols, "└", "┘", "[Esc / q] Back to Commit List", false);
+    snprintf(raw, sizeof(raw), "/ %s", config->search_query);
+    snprintf(styled, sizeof(styled), "%sSearch:%s %s%s", ANSI_FG_CYAN, ANSI_RESET, config->search_query, ANSI_RESET);
+
+    draw_box_row(config->term_cols, raw, styled);
+
+    snprintf(raw, sizeof(raw), "Matches: %zu", matches);
+    snprintf(styled, sizeof(styled), "%sMatches:%s %zu", ANSI_DIM, ANSI_RESET, matches);
+
+    draw_box_row(config->term_cols, raw, styled);
+
+	int rows = config->term_rows - 4;
+    if (rows < 1) rows = 1;
+
+    for (int row = 0; row < rows; row++) {
+        size_t idx = config->scroll_offset + (size_t)row;
+        const Commit* c = get_matching_commit(commits, config, idx);
+
+        if (c) {
+            snprintf(raw, sizeof(raw), "● %-8s %s", c->hash, c->subject);
+            snprintf(styled, sizeof(styled), "%s●%s %s%-8s%s %s", ANSI_FG_CYAN, ANSI_RESET, ANSI_DIM, c->hash, ANSI_RESET, c->subject);
+            draw_box_row(config->term_cols, raw, styled);
+        } else {
+            draw_box_row(config->term_cols, "", "");
+        }
+    }
+
+    draw_box_border(config->term_cols, "└", "┘", "[Enter] Apply  [Backspace] Delete  [Esc] Cancel", false);
 }
 
 void draw(const Config* config, const CommitList* commits, const DiffView* diff) {
@@ -590,8 +733,8 @@ void draw(const Config* config, const CommitList* commits, const DiffView* diff)
 			draw_diff_view(config, &commits->items[config->selected_index], diff);
 			break;
 		case MODE_SEARCH:
-			draw_placeholder_view(config, "GIT EXPLORER · SEARCH", "Search view ready to be wired up...");
-			break;
+		    draw_search_view(config, commits);
+		    break;
 	}
 }
 
@@ -728,7 +871,8 @@ int main(void) {
 		.selected_index = 0,
 		.scroll_offset = 0,
 		.running = true,
-		.mode = MODE_COMMIT_LIST
+		.mode = MODE_COMMIT_LIST,
+		.search_query = ""
 	};
 
 	DiffView diff = {0};
