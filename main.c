@@ -12,19 +12,23 @@
 #define ANSI_CLEAR_LINE     "\x1b[K"
 #define ANSI_CURSOR_HIDE    "\x1b[?25l"
 #define ANSI_CURSOR_SHOW    "\x1b[?25h"
+#define ANSI_CLEAR_SCREEN   "\x1b[2J"
 
 #define ANSI_RESET          "\x1b[0m"
 #define ANSI_BOLD           "\x1b[1m"
 #define ANSI_DIM            "\x1b[2m"
 #define ANSI_INVERSE        "\x1b[7m"
-#define ANSI_FG_YELLOW      "\x1b[33m"
+#define ANSI_FG_RED         "\x1b[31m"
 #define ANSI_FG_GREEN       "\x1b[32m"
+#define ANSI_FG_YELLOW      "\x1b[33m"
 #define ANSI_FG_CYAN        "\x1b[36m"
 
 struct termios orig_termios;
 
 enum Key {
 	KEY_NONE = 0,
+	KEY_CTRL_D = 4,
+	KEY_CTRL_U = 21,
 	KEY_ARROW_UP = 1000,
 	KEY_ARROW_DOWN,
 	KEY_ARROW_LEFT,
@@ -55,6 +59,13 @@ typedef struct {
 } CommitList;
 
 typedef struct {
+	char** lines;
+	size_t count;
+	size_t capacity;
+	size_t scroll_offset;
+} DiffView;
+
+typedef struct {
 	int term_rows;
 	int term_cols;
 	size_t selected_index;
@@ -80,7 +91,86 @@ void cleanup(void) {
 	write(STDOUT_FILENO, ANSI_ALT_SCREEN_OFF, strlen(ANSI_ALT_SCREEN_OFF));
 }
 
-int read_key() {
+void clear_screen(void) {
+	write(STDOUT_FILENO, ANSI_CLEAR_SCREEN ANSI_CURSOR_HOME, strlen(ANSI_CLEAR_SCREEN ANSI_CURSOR_HOME));
+}
+
+void trim_newline(char *str) {
+	size_t len = strlen(str);
+	while (len > 0 && (str[len - 1] == '\n' || str[len - 1] == '\r')) {
+		str[--len] = '\0';
+	}
+}
+
+void push_diff_line(DiffView *diff, const char *line) {
+	if (diff->count >= diff->capacity) {
+		size_t new_cap = diff->capacity == 0 ? 100 : diff->capacity * 2;
+		char **tmp = realloc(diff->lines, sizeof(char *) * new_cap);
+		if (!tmp) {
+			perror("Failed to realloc DiffView lines");
+			return;
+		}
+		diff->lines = tmp;
+		diff->capacity = new_cap;
+	}
+
+	char *copy = malloc(strlen(line) + 1);
+	if (!copy) {
+		perror("Failed to allocate diff line");
+		return;
+	}
+	strcpy(copy, line);
+	diff->lines[diff->count++] = copy;
+}
+
+void free_diff(DiffView *diff) {
+	for (size_t i = 0; i < diff->count; i++) {
+		free(diff->lines[i]);
+	}
+	free(diff->lines);
+	diff->lines = NULL;
+	diff->count = 0;
+	diff->capacity = 0;
+	diff->scroll_offset = 0;
+}
+
+void load_diff(DiffView *diff, const char *hash) {
+	free_diff(diff);
+
+	char cmd[128];
+	snprintf(cmd, sizeof(cmd), "git show --stat --patch --color=never %s 2>/dev/null", hash);
+	FILE *file = popen(cmd, "r");
+	if (file == NULL) {
+		perror("Failed to get diff");
+		return;
+	}
+
+	char line[2048];
+	char expanded[8192];
+
+	while (fgets(line, sizeof(line), file) != NULL) {
+		trim_newline(line);
+
+		size_t dst = 0;
+		for (size_t src = 0; line[src] != '\0' && dst + 4 < sizeof(expanded); src++) {
+			if (line[src] == '\t') {
+				expanded[dst++] = ' ';
+				expanded[dst++] = ' ';
+				expanded[dst++] = ' ';
+				expanded[dst++] = ' ';
+			} else {
+				expanded[dst++] = line[src];
+			}
+		}
+		expanded[dst] = '\0';
+
+		push_diff_line(diff, expanded);
+	}
+
+	pclose(file);
+}
+
+int read_key(void) {
 	char c = 0;
 	if (read(STDIN_FILENO, &c, 1) <= 0) {
 		return KEY_NONE;
@@ -118,7 +208,12 @@ int get_commit_list_height(const Config* config) {
 	return (h > 1) ? h : 1;
 }
 
-void handle_commit_list_input(Config* config, const CommitList* commits, int key) {
+int get_diff_view_height(const Config* config) {
+	int h = config->term_rows - 2;
+	return (h > 1) ? h : 1;
+}
+
+void handle_commit_list_input(Config* config, const CommitList* commits, DiffView* diff, int key) {
 	int visible_rows = get_commit_list_height(config);
 
 	switch (key) {
@@ -157,7 +252,10 @@ void handle_commit_list_input(Config* config, const CommitList* commits, int key
 			break;
 
 		case KEY_ENTER:
-			config->mode = MODE_DIFF_VIEW;
+			if (commits->count > 0) {
+				load_diff(diff, commits->items[config->selected_index].hash);
+				config->mode = MODE_DIFF_VIEW;
+			}
 			break;
 
 		case '/':
@@ -170,19 +268,78 @@ void handle_commit_list_input(Config* config, const CommitList* commits, int key
 	}
 }
 
-void handle_input(Config* config, const CommitList* commits, int key) {
+void handle_diff_view_input(Config* config, DiffView* diff, int key) {
+	size_t visible_rows = (size_t)get_diff_view_height(config);
+	size_t max_scroll = (diff->count > visible_rows) ? (diff->count - visible_rows) : 0;
+	size_t half_page = (visible_rows > 2) ? (visible_rows / 2) : 1;
+
+	switch (key) {
+		case KEY_ARROW_UP:
+		case 'k':
+			if (diff->scroll_offset > 0) {
+				diff->scroll_offset--;
+			}
+			break;
+
+		case KEY_ARROW_DOWN:
+		case 'j':
+			if (diff->scroll_offset < max_scroll) {
+				diff->scroll_offset++;
+			}
+			break;
+
+		case KEY_CTRL_U:
+			if (diff->scroll_offset > half_page) {
+				diff->scroll_offset -= half_page;
+			} else {
+				diff->scroll_offset = 0;
+			}
+			break;
+
+		case KEY_CTRL_D:
+			if (diff->scroll_offset + half_page < max_scroll) {
+				diff->scroll_offset += half_page;
+			} else {
+				diff->scroll_offset = max_scroll;
+			}
+			break;
+
+		case 'g':
+			diff->scroll_offset = 0;
+			break;
+
+		case 'G':
+			diff->scroll_offset = max_scroll;
+			break;
+
+		case KEY_ESC:
+		case 'q':
+			config->mode = MODE_COMMIT_LIST;
+			break;
+	}
+}
+
+void handle_input(Config* config, const CommitList* commits, DiffView* diff, int key) {
 	if (key == KEY_NONE) return;
+
+	Mode prev_mode = config->mode;
 
 	switch (config->mode) {
 		case MODE_COMMIT_LIST:
-			handle_commit_list_input(config, commits, key);
+			handle_commit_list_input(config, commits, diff, key);
 			break;
 		case MODE_DIFF_VIEW:
+			handle_diff_view_input(config, diff, key);
+			break;
 		case MODE_SEARCH:
 			if (key == KEY_ESC || key == 'q') {
 				config->mode = MODE_COMMIT_LIST;
 			}
 			break;
+	}
+
+	if (config->mode != prev_mode) {
+		clear_screen();
 	}
 }
 
@@ -334,6 +491,59 @@ void draw_commit_list(const Config* config, const CommitList* commits) {
 	draw_box_border(config->term_cols, "└", "┘", status, false);
 }
 
+void draw_diff_view(const Config* config, const Commit* commit, const DiffView* diff) {
+	char title[512];
+	snprintf(title, sizeof(title), "GIT EXPLORER · DIFF VIEW (%s · %s)", commit->hash, commit->subject);
+	draw_box_border(config->term_cols, "┌", "┐", title, true);
+
+	int body_rows = get_diff_view_height(config);
+	int inner = config->term_cols - 4;
+	if (inner < 1) inner = 1;
+	if (inner > 500) inner = 500;
+
+	char raw[512];
+	char styled[1024];
+
+	for (int row = 0; row < body_rows; row++) {
+		size_t idx = diff->scroll_offset + (size_t)row;
+
+		if (idx < diff->count) {
+			snprintf(raw, sizeof(raw), "%s", diff->lines[idx]);
+			raw[inner] = '\0';
+
+			if (strncmp(raw, "diff --git", 10) == 0 ||
+			    strncmp(raw, "index ", 6) == 0 ||
+			    strncmp(raw, "--- ", 4) == 0 ||
+			    strncmp(raw, "+++ ", 4) == 0) {
+				snprintf(styled, sizeof(styled), "%s%s%s", ANSI_BOLD, raw, ANSI_RESET);
+			} else if (strncmp(raw, "@@", 2) == 0) {
+				snprintf(styled, sizeof(styled), "%s%s%s", ANSI_FG_CYAN, raw, ANSI_RESET);
+			} else if (raw[0] == '+') {
+				snprintf(styled, sizeof(styled), "%s%s%s", ANSI_FG_GREEN, raw, ANSI_RESET);
+			} else if (raw[0] == '-') {
+				snprintf(styled, sizeof(styled), "%s%s%s", ANSI_FG_RED, raw, ANSI_RESET);
+			} else if (strncmp(raw, "commit ", 7) == 0) {
+				snprintf(styled, sizeof(styled), "%s%s%s", ANSI_FG_YELLOW, raw, ANSI_RESET);
+			} else {
+				snprintf(styled, sizeof(styled), "%s", raw);
+			}
+
+			draw_box_row(config->term_cols, raw, styled);
+		} else {
+			snprintf(raw, sizeof(raw), "~");
+			snprintf(styled, sizeof(styled), "%s~%s", ANSI_DIM, ANSI_RESET);
+			draw_box_row(config->term_cols, raw, styled);
+		}
+	}
+
+	char status[256];
+	size_t top_line = (diff->count > 0) ? (diff->scroll_offset + 1) : 0;
+	snprintf(status, sizeof(status),
+	         "Line %zu/%zu · [j/k] Scroll  [Ctrl+u/d] Half-Page  [g/G] Top/Bottom  [Esc/q] Back",
+	         top_line, diff->count);
+	draw_box_border(config->term_cols, "└", "┘", status, false);
+}
+
 void draw_placeholder_view(const Config* config, const char* title, const char* hint) {
 	draw_box_border(config->term_cols, "┌", "┐", title, true);
 
@@ -356,7 +566,7 @@ void draw_placeholder_view(const Config* config, const char* title, const char* 
 	draw_box_border(config->term_cols, "└", "┘", "[Esc / q] Back to Commit List", false);
 }
 
-void draw(const Config* config, const CommitList* commits) {
+void draw(const Config* config, const CommitList* commits, const DiffView* diff) {
 	write(STDOUT_FILENO, ANSI_CURSOR_HOME, strlen(ANSI_CURSOR_HOME));
 
 	switch (config->mode) {
@@ -364,7 +574,7 @@ void draw(const Config* config, const CommitList* commits) {
 			draw_commit_list(config, commits);
 			break;
 		case MODE_DIFF_VIEW:
-			draw_placeholder_view(config, "GIT EXPLORER · DIFF VIEW", "Diff view ready to be wired up...");
+			draw_diff_view(config, &commits->items[config->selected_index], diff);
 			break;
 		case MODE_SEARCH:
 			draw_placeholder_view(config, "GIT EXPLORER · SEARCH", "Search view ready to be wired up...");
@@ -372,113 +582,103 @@ void draw(const Config* config, const CommitList* commits) {
 	}
 }
 
-void trim_newline(char *str) {
-    size_t len = strlen(str);
-    while (len > 0 && (str[len - 1] == '\n' || str[len - 1] == '\r')) {
-        str[--len] = '\0';
-    }
-}
-
 void push_commit(CommitList *list, Commit c) {
-    if (list->count >= list->capacity) {
-        size_t new_cap = list->capacity == 0 ? 10 : list->capacity * 2;
-        Commit *tmp = realloc(list->items, sizeof(Commit) * new_cap);
-        if (!tmp) {
-            perror("Failed to realloc CommitList");
-            return;
-        }
-        list->items = tmp;
-        list->capacity = new_cap;
-    }
-    list->items[list->count++] = c;
+	if (list->count >= list->capacity) {
+		size_t new_cap = list->capacity == 0 ? 10 : list->capacity * 2;
+		Commit *tmp = realloc(list->items, sizeof(Commit) * new_cap);
+		if (!tmp) {
+			perror("Failed to realloc CommitList");
+			return;
+		}
+		list->items = tmp;
+		list->capacity = new_cap;
+	}
+	list->items[list->count++] = c;
 }
 
 CommitList load_commits(void) {
-    CommitList list = {
-        .items = malloc(sizeof(Commit) * 10),
-        .count = 0,
-        .capacity = 10
-    };
+	CommitList list = {
+		.items = malloc(sizeof(Commit) * 10),
+		.count = 0,
+		.capacity = 10
+	};
 
-    if (!list.items) {
-        perror("Failed to allocate CommitList");
-        list.capacity = 0;
-        return list;
-    }
+	if (!list.items) {
+		perror("Failed to allocate CommitList");
+		list.capacity = 0;
+		return list;
+	}
 
-    FILE *file = popen("git log --parents --decorate --abbrev-commit 2>/dev/null", "r");
-    if (file == NULL) {
-        perror("Failed to get commits");
-        return list;
-    }
+	FILE *file = popen("git log --parents --decorate --abbrev-commit 2>/dev/null", "r");
+	if (file == NULL) {
+		perror("Failed to get commits");
+		return list;
+	}
 
-    Commit current = {0};
-    int has_commit = 0;
-    char line[1024];
+	Commit current = {0};
+	int has_commit = 0;
+	char line[1024];
 
-    while (fgets(line, sizeof(line), file) != NULL) {
-        trim_newline(line);
+	while (fgets(line, sizeof(line), file) != NULL) {
+		trim_newline(line);
 
-        if (strncmp(line, "commit ", 7) == 0) {
-            if (has_commit) {
-                push_commit(&list, current);
-                memset(&current, 0, sizeof(Commit));
-            }
-            has_commit = 1;
+		if (strncmp(line, "commit ", 7) == 0) {
+			if (has_commit) {
+				push_commit(&list, current);
+				memset(&current, 0, sizeof(Commit));
+			}
+			has_commit = 1;
 
-            char *p = line + 7;
+			char *p = line + 7;
 
-            char *ref_start = strchr(p, '(');
-            if (ref_start) {
-                snprintf(current.refs, sizeof(current.refs), "%s", ref_start);
-                *ref_start = '\0';
-            }
+			char *ref_start = strchr(p, '(');
+			if (ref_start) {
+				snprintf(current.refs, sizeof(current.refs), "%s", ref_start);
+				*ref_start = '\0';
+			}
 
-            char *space = strchr(p, ' ');
-            if (space) {
-                *space = '\0';
-                snprintf(current.hash, sizeof(current.hash), "%.15s", p);
+			char *space = strchr(p, ' ');
+			if (space) {
+				*space = '\0';
+				snprintf(current.hash, sizeof(current.hash), "%.15s", p);
 
-                char *parents_start = space + 1;
-                while (*parents_start == ' ') parents_start++;
+				char *parents_start = space + 1;
+				while (*parents_start == ' ') parents_start++;
 
-                size_t plen = strlen(parents_start);
-                while (plen > 0 && parents_start[plen - 1] == ' ') {
-                    parents_start[--plen] = '\0';
-                }
-                snprintf(current.parents, sizeof(current.parents), "%s", parents_start);
-            } else {
-                snprintf(current.hash, sizeof(current.hash), "%.15s", p);
-            }
-        } 
-        else if (strncmp(line, "Author:", 7) == 0) {
-            char *val = line + 7;
-            while (*val == ' ' || *val == '\t') val++;
-            snprintf(current.author, sizeof(current.author), "%s", val);
-        } 
-        else if (strncmp(line, "Date:", 5) == 0) {
-            char *val = line + 5;
-            while (*val == ' ' || *val == '\t') val++;
-            snprintf(current.date, sizeof(current.date), "%s", val);
-        } 
-        else if (strncmp(line, "    ", 4) == 0 && current.subject[0] == '\0') {
-            snprintf(current.subject, sizeof(current.subject), "%s", line + 4);
-        }
-    }
+				size_t plen = strlen(parents_start);
+				while (plen > 0 && parents_start[plen - 1] == ' ') {
+					parents_start[--plen] = '\0';
+				}
+				snprintf(current.parents, sizeof(current.parents), "%s", parents_start);
+			} else {
+				snprintf(current.hash, sizeof(current.hash), "%.15s", p);
+			}
+		} else if (strncmp(line, "Author:", 7) == 0) {
+			char *val = line + 7;
+			while (*val == ' ' || *val == '\t') val++;
+			snprintf(current.author, sizeof(current.author), "%s", val);
+		} else if (strncmp(line, "Date:", 5) == 0) {
+			char *val = line + 5;
+			while (*val == ' ' || *val == '\t') val++;
+			snprintf(current.date, sizeof(current.date), "%s", val);
+		} else if (strncmp(line, "    ", 4) == 0 && current.subject[0] == '\0') {
+			snprintf(current.subject, sizeof(current.subject), "%s", line + 4);
+		}
+	}
 
-    if (has_commit) {
-        push_commit(&list, current);
-    }
+	if (has_commit) {
+		push_commit(&list, current);
+	}
 
-    pclose(file);
-    return list;
+	pclose(file);
+	return list;
 }
 
 void free_commits(CommitList *list) {
-    free(list->items);
-    list->items = NULL;
-    list->count = 0;
-    list->capacity = 0;
+	free(list->items);
+	list->items = NULL;
+	list->count = 0;
+	list->capacity = 0;
 }
 
 int main(void) {
@@ -496,18 +696,20 @@ int main(void) {
 	}
 	atexit(cleanup);
 
-    struct termios raw = orig_termios;
-    raw.c_lflag &= ~(ECHO | ICANON);
-    raw.c_cc[VMIN] = 0;
-    raw.c_cc[VTIME] = 1;
+	struct termios raw = orig_termios;
+	raw.c_lflag &= ~(ECHO | ICANON);
+	raw.c_iflag &= ~(ICRNL);
+	raw.c_cc[VMIN] = 0;
+	raw.c_cc[VTIME] = 1;
 
 	if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
-        perror("tcsetattr");
-        return 1;
-    }
+		perror("tcsetattr");
+		return 1;
+	}
 
 	write(STDOUT_FILENO, ANSI_ALT_SCREEN_ON, strlen(ANSI_ALT_SCREEN_ON));
 	write(STDOUT_FILENO, ANSI_CURSOR_HIDE, strlen(ANSI_CURSOR_HIDE));
+	clear_screen();
 
 	Config config = {
 		.selected_index = 0,
@@ -516,13 +718,16 @@ int main(void) {
 		.mode = MODE_COMMIT_LIST
 	};
 
+	DiffView diff = {0};
+
 	while (config.running) {
 		update_window_size(&config);
-		draw(&config, &commits);
+		draw(&config, &commits, &diff);
 		int key = read_key();
-		handle_input(&config, &commits, key);
+		handle_input(&config, &commits, &diff, key);
 	}
 
+	free_diff(&diff);
 	free_commits(&commits);
 	return 0;
 }
